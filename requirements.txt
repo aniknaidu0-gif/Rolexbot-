@@ -1,2 +1,4 @@
 pyTelegramBotAPI
 flask
+fpdf2
+matplotlib

@@ -1,4 +1,5 @@
-import os, re, io, time, base64, threading
+
+import os, re, io, json, time, base64, threading
 from datetime import datetime, timezone, timedelta
 from flask import Flask
 import requests
@@ -11,13 +12,12 @@ import matplotlib.pyplot as plt
 
 TOKEN = os.environ.get("TOKEN")
 GH_TOKEN = os.environ.get("GH_TOKEN")
-GH_REPO = os.environ.get("GH_REPO")  # যেমন: username/Rolexbot-
+GH_REPO = os.environ.get("GH_REPO")
 
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
 app = Flask(__name__)
 BD_TZ = timezone(timedelta(hours=6))
 
-# গ্রুপ ও অ্যাডমিন কনফিগারেশন
 ADMIN_ID = None
 SELLER_GROUP_ID = None
 GP_GROUP_ID = None
@@ -25,7 +25,6 @@ ROBI_GROUP_ID = None
 BL_GROUP_ID = None
 BOT_ACTIVE = True
 
-# কাজের ডাটা স্টোরেজ
 jobs = {}
 msg_to_job = {}
 sprinter_stats = {}
@@ -40,15 +39,73 @@ custom_timer_wait = {}
 job_counter = 1041
 last_report_date = ""
 
-# অ্যাডমিন-অনলি গোপন পেমেন্ট লেজার ডাটা
 seller_rates = {"GP": 0.0, "ROBI": 0.0, "BL": 0.0}
 sprinter_rates = {"GP": 0.0, "ROBI": 0.0, "BL": 0.0}
-seller_payments = {}    # {seller_name: [{"date": str, "amount": float, "note": str}]}
-sprinter_payments = {}  # {sprinter_name: [{"date": str, "amount": float, "note": str}]}
+seller_payments = {}
+sprinter_payments = {}
+backup_lock = threading.Lock()
+
+# GitHub-এ স্থায়ী ডাটা ব্যাকআপ সেভ ও লোড ফাংশন
+def save_backup_to_github():
+    if not GH_TOKEN or not GH_REPO:
+        return
+    with backup_lock:
+        try:
+            state = {
+                "ADMIN_ID": ADMIN_ID, "SELLER_GROUP_ID": SELLER_GROUP_ID,
+                "GP_GROUP_ID": GP_GROUP_ID, "ROBI_GROUP_ID": ROBI_GROUP_ID, "BL_GROUP_ID": BL_GROUP_ID,
+                "job_counter": job_counter, "jobs": {str(k): v for k, v in jobs.items()},
+                "hourly_logs": hourly_logs, "seller_rates": seller_rates, "sprinter_rates": sprinter_rates,
+                "seller_payments": seller_payments, "sprinter_payments": sprinter_payments,
+                "verified_users": {str(k): v for k, v in verified_users.items()}
+            }
+            content_b64 = base64.b64encode(json.dumps(state, ensure_ascii=False).encode("utf-8")).decode("utf-8")
+            api_url = f"https://api.github.com/repos/{GH_REPO}/contents/backup_data.json"
+            headers = {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github.v3+json"}
+            r = requests.get(api_url, headers=headers, timeout=10)
+            payload = {"message": "Auto-backup work & payment data", "content": content_b64}
+            if r.status_code == 200 and r.json().get("sha"):
+                payload["sha"] = r.json().get("sha")
+            requests.put(api_url, json=payload, headers=headers, timeout=15)
+        except Exception:
+            pass
+
+def trigger_async_backup():
+    threading.Thread(target=save_backup_to_github, daemon=True).start()
+
+def load_backup_from_github():
+    global ADMIN_ID, SELLER_GROUP_ID, GP_GROUP_ID, ROBI_GROUP_ID, BL_GROUP_ID, job_counter, jobs, hourly_logs, seller_rates, sprinter_rates, seller_payments, sprinter_payments, verified_users
+    if not GH_TOKEN or not GH_REPO:
+        return
+    try:
+        api_url = f"https://api.github.com/repos/{GH_REPO}/contents/backup_data.json"
+        headers = {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github.v3+json"}
+        r = requests.get(api_url, headers=headers, timeout=15)
+        if r.status_code == 200:
+            raw = base64.b64decode(r.json()["content"]).decode("utf-8")
+            state = json.loads(raw)
+            ADMIN_ID = state.get("ADMIN_ID", ADMIN_ID)
+            SELLER_GROUP_ID = state.get("SELLER_GROUP_ID", SELLER_GROUP_ID)
+            GP_GROUP_ID = state.get("GP_GROUP_ID", GP_GROUP_ID)
+            ROBI_GROUP_ID = state.get("ROBI_GROUP_ID", ROBI_GROUP_ID)
+            BL_GROUP_ID = state.get("BL_GROUP_ID", BL_GROUP_ID)
+            job_counter = state.get("job_counter", job_counter)
+            jobs = {int(k): v for k, v in state.get("jobs", {}).items()}
+            for jid, j in jobs.items():
+                if j.get("msg_id"):
+                    msg_to_job[j["msg_id"]] = jid
+            hourly_logs = state.get("hourly_logs", [])
+            seller_rates.update(state.get("seller_rates", {}))
+            sprinter_rates.update(state.get("sprinter_rates", {}))
+            seller_payments = state.get("seller_payments", {})
+            sprinter_payments = state.get("sprinter_payments", {})
+            verified_users = {int(k): v for k, v in state.get("verified_users", {}).items()}
+    except Exception:
+        pass
 
 @app.route('/')
 def home():
-    return "Rolexbot All-in-One Master System is Running 24/7!"
+    return "Rolexbot All-in-One Master System (Persistent Backup + Monthly Report) is Running!"
 
 def run_flask():
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
@@ -63,8 +120,9 @@ def get_admin_home_kb():
     kb = ReplyKeyboardMarkup(resize_keyboard=True)
     kb.add(KeyboardButton("📊 Live Dashboard"), KeyboardButton("🕯️ Hourly Candle"))
     kb.add(KeyboardButton("📑 Today Report"), KeyboardButton("⏮️ Yesterday Report"))
-    kb.add(KeyboardButton("📄 Work PDF"), KeyboardButton("💰 Payment Ledger"))
-    kb.add(KeyboardButton("🧾 Payment PDF"), KeyboardButton("🟢 Bot ON"), KeyboardButton("🔴 Bot OFF"))
+    kb.add(KeyboardButton("📆 Monthly Report"), KeyboardButton("📄 Work PDF"))
+    kb.add(KeyboardButton("💰 Payment Ledger"), KeyboardButton("🧾 Payment PDF"))
+    kb.add(KeyboardButton("💾 Backup Now"), KeyboardButton("🟢 Bot ON"), KeyboardButton("🔴 Bot OFF"))
     return kb
 
 def get_keyboard(job_id):
@@ -157,15 +215,13 @@ def normalize_bd_phone(raw_num):
         return raw_num[4:]
     return None
 
-# স্মার্ট ৩-অপারেটর পার্সার (GP 8-digit, Robi gap/EL 018/016, BL 6-digit)
 def parse_work_message(text):
     lines = text.splitlines()
     all_tokens = re.findall(r"\d+", text)
 
-    # সব মোবাইল নম্বর সংগ্রহ
     gp_nums, robi_nums, bl_nums = [], [], []
     line_phones = []
-    for idx, line in enumerate(lines):
+    for line in lines:
         nums_in_line = re.findall(r"\d+", line)
         phones_here = []
         for n in nums_in_line:
@@ -183,21 +239,17 @@ def parse_work_message(text):
             elif p.startswith(("019", "014")):
                 bl_nums.append(p)
 
-    # অপারেটর অনুযায়ী কোড ও পাসওয়ার্ড বের করা
     gp_code, gp_pass = None, None
     robi_code, robi_pass = None, None
     bl_code, bl_pass = None, None
 
-    # 1. GP Parsing (8-digit code, 6-digit pass)
     for tok in all_tokens:
         if len(tok) == 8 and not gp_code:
             gp_code = tok
         elif len(tok) == 6 and not gp_pass:
             gp_pass = tok
 
-    # 2. Robi Parsing (আলাদা গ্যাপে থাকা 018/016 অথবা EL/Code/নাম সহ নম্বর হলো Retail Code)
     if robi_nums:
-        # পাসওয়ার্ড খোঁজা (Pass/Pin লেখা থাকলে বা আলাদা ৬ ডিজিট)
         pass_m = re.search(r"(?:pass|password|pin)\s*[:=\-]?\s*(\d{4,8})", text, re.IGNORECASE)
         if pass_m:
             robi_pass = pass_m.group(1)
@@ -209,7 +261,6 @@ def parse_work_message(text):
         if not robi_pass:
             robi_pass = "N/A"
 
-        # রবির রিটেইল কোড খোঁজা (যে লাইনে EL/Retail/Code/অক্ষর আছে অথবা ওপর-নিচে গ্যাপ দিয়ে আলাদা একক নম্বর)
         candidate_code = None
         for idx, phones_here in enumerate(line_phones):
             if len(phones_here) == 1:
@@ -227,7 +278,6 @@ def parse_work_message(text):
         else:
             robi_code = robi_nums[0]
 
-    # 3. BL Parsing (৬ ডিজিট রিটেইল কোড এবং ৬ ডিজিট পাসওয়ার্ড, অনেক সময় একই বা ১টি থাকে)
     if bl_nums:
         six_digits = [tok for tok in all_tokens if len(tok) == 6]
         if len(six_digits) >= 2:
@@ -271,22 +321,20 @@ def get_clip_keyboard():
     kb.add(InlineKeyboardButton("❌ Close", callback_data="clipclose_0"))
     return kb
 
-# ছবির ফরম্যাট অনুযায়ী SPRINTER DAILY REPORT (কাজের রিপোর্ট — টাকা ছাড়া)
-def generate_structured_reports(target_date_str):
-    day_jobs = [j for j in jobs.values() if j["work_date"] == target_date_str]
+# তারিখ (YYYY-MM-DD) অথবা মাস (YYYY-MM) উভয়ের জন্য রিপোর্ট জেনারেটর
+def generate_structured_reports(filter_prefix, is_monthly=False):
+    matched_jobs = [j for j in jobs.values() if j["work_date"].startswith(filter_prefix)]
+    title_header = "📊 <b>SPRINTER MONTHLY REPORT</b>" if is_monthly else "📊 <b>SPRINTER DAILY REPORT</b>"
+    date_label = f"🗓️ Month: <b>{filter_prefix}</b>" if is_monthly else f"🗓️ Done Date: <b>{filter_prefix}</b>"
 
-    admin_lines = [
-        "📊 <b>SPRINTER DAILY REPORT</b>",
-        f"🗓️ Done Date: <b>{target_date_str}</b>",
-        "━━━━━━━━━━━━━━━━━━━━━━"
-    ]
-    if not day_jobs:
-        admin_lines.append("\nএই তারিখে কোনো কাজের রেকর্ড পাওয়া যায়নি।")
+    admin_lines = [title_header, date_label, "━━━━━━━━━━━━━━━━━━━━━━"]
+    if not matched_jobs:
+        admin_lines.append("\nএই সময়ে কোনো কাজের রেকর্ড পাওয়া যায়নি।")
     else:
-        operators = sorted(list(set(j["operator"] for j in day_jobs)))
+        operators = sorted(list(set(j["operator"] for j in matched_jobs)))
         grand_total = 0
         for op in operators:
-            op_jobs = [j for j in day_jobs if j["operator"] == op]
+            op_jobs = [j for j in matched_jobs if j["operator"] == op]
             admin_lines.append(f"\n⚙️ <b>Group: {op} CODE</b>")
             group_total = 0
             sprinters = sorted(list(set(j["receiver_clean"] for j in op_jobs)))
@@ -302,7 +350,8 @@ def generate_structured_reports(target_date_str):
                     for j in sel_jobs:
                         done_cnt = j["done"]
                         sub_total += done_cnt
-                        admin_lines.append(f"<code>{j['code']}</code> — <b>{done_cnt}</b> পিস")
+                        d_tag = f" ({j['work_date'][5:]})" if is_monthly else ""
+                        admin_lines.append(f"<code>{j['code']}</code>{d_tag} — <b>{done_cnt}</b> পিস")
                     admin_lines.append(f"Sub-total: <b>{sub_total}</b> পিস")
                     sp_total += sub_total
                 admin_lines.append(f"<b>Sprinter Total: {sp_total} পিস</b>")
@@ -313,15 +362,14 @@ def generate_structured_reports(target_date_str):
 
     admin_text = "\n".join(admin_lines)
 
-    # Seller Personal Work Report (কোনো টাকার হিসাব নেই)
     seller_reports = {}
-    seller_ids = set(j["seller_id"] for j in day_jobs if j.get("seller_id"))
+    seller_ids = set(j["seller_id"] for j in matched_jobs if j.get("seller_id"))
     for sid in seller_ids:
-        s_jobs = [j for j in day_jobs if j.get("seller_id") == sid]
+        s_jobs = [j for j in matched_jobs if j.get("seller_id") == sid]
         s_name = s_jobs[0]["seller_name"]
         s_lines = [
             "📊 <b>SELLER DAILY WORK REPORT</b>",
-            f"🗓️ Done Date: <b>{target_date_str}</b>",
+            date_label,
             f"👤 Seller: <b>{s_name}</b>",
             "━━━━━━━━━━━━━━━━━━━━━━"
         ]
@@ -332,15 +380,14 @@ def generate_structured_reports(target_date_str):
         s_lines.append(f"━━━━━━━━━━━━━━━━━━━━━━\n✅ <b>আপনার সর্বমোট Done: {s_tot} পিস</b>")
         seller_reports[sid] = "\n".join(s_lines)
 
-    # Sprinter Personal Work Report (কোনো টাকার হিসাব নেই)
     sprinter_reports = {}
-    sprinter_ids = set(j["sprinter_id"] for j in day_jobs if j.get("sprinter_id"))
+    sprinter_ids = set(j["sprinter_id"] for j in matched_jobs if j.get("sprinter_id"))
     for spid in sprinter_ids:
-        sp_jobs = [j for j in day_jobs if j.get("sprinter_id") == spid]
+        sp_jobs = [j for j in matched_jobs if j.get("sprinter_id") == spid]
         sp_name = sp_jobs[0]["receiver_clean"]
         sp_lines = [
             "📊 <b>SPRINTER DAILY REPORT</b>",
-            f"🗓️ Done Date: <b>{target_date_str}</b>",
+            date_label,
             f"👤 <b>{sp_name}</b>",
             "━━━━━━━━━━━━━━━━━━━━━━"
         ]
@@ -353,7 +400,6 @@ def generate_structured_reports(target_date_str):
 
     return admin_text, seller_reports, sprinter_reports
 
-# শুধুমাত্র অ্যাডমিনের জন্য গোপন পেমেন্ট লেজার হিসাব
 def build_payment_ledger_text():
     lines = [
         "💰 <b>ADMIN PRIVATE PAYMENT LEDGER</b>",
@@ -377,8 +423,7 @@ def build_payment_ledger_text():
             bill = (gp_d * seller_rates["GP"]) + (rb_d * seller_rates["ROBI"]) + (bl_d * seller_rates["BL"])
             paid = sum(p["amount"] for p in seller_payments.get(sel, []))
             due = bill - paid
-            tot_sel_bill += bill
-            tot_sel_paid += paid
+            tot_sel_bill += bill; tot_sel_paid += paid
             lines.append(
                 f"📍 <b>{sel}</b> (Done: GP={gp_d}, ROBI={rb_d}, BL={bl_d})\n"
                 f"   💵 মোট বিল: <b>{bill:,.2f}</b> | জমা/পরিশোধ: <b>{paid:,.2f}</b> | বাকি (Due): <b>{due:,.2f}</b>"
@@ -398,8 +443,7 @@ def build_payment_ledger_text():
             bill = (gp_d * sprinter_rates["GP"]) + (rb_d * sprinter_rates["ROBI"]) + (bl_d * sprinter_rates["BL"])
             paid = sum(p["amount"] for p in sprinter_payments.get(sp, []))
             due = bill - paid
-            tot_sp_bill += bill
-            tot_sp_paid += paid
+            tot_sp_bill += bill; tot_sp_paid += paid
             lines.append(
                 f"👤 <b>{sp}</b> (Done: GP={gp_d}, ROBI={rb_d}, BL={bl_d})\n"
                 f"   💵 মোট প্রাপ্য: <b>{bill:,.2f}</b> | পরিশোধ: <b>{paid:,.2f}</b> | বাকি: <b>{due:,.2f}</b>"
@@ -469,23 +513,23 @@ def create_payment_pdf():
     buf.seek(0)
     return buf
 
-def create_pdf_report(target_date_str):
+def create_pdf_report(filter_prefix, is_monthly=False):
     pdf = FPDF()
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 10, "SPRINTER DAILY REPORT", ln=True, align="C")
+    pdf.cell(0, 10, "SPRINTER MONTHLY REPORT" if is_monthly else "SPRINTER DAILY REPORT", ln=True, align="C")
     pdf.set_font("Helvetica", "", 11)
-    pdf.cell(0, 8, f"Done Date: {target_date_str}", ln=True, align="C")
+    pdf.cell(0, 8, f"{'Month' if is_monthly else 'Done Date'}: {filter_prefix}", ln=True, align="C")
     pdf.ln(5)
 
-    day_jobs = [j for j in jobs.values() if j["work_date"] == target_date_str]
-    if not day_jobs:
-        pdf.cell(0, 10, "No work data recorded for this date.", ln=True)
+    matched_jobs = [j for j in jobs.values() if j["work_date"].startswith(filter_prefix)]
+    if not matched_jobs:
+        pdf.cell(0, 10, "No work data recorded for this period.", ln=True)
     else:
-        operators = sorted(list(set(j["operator"] for j in day_jobs)))
+        operators = sorted(list(set(j["operator"] for j in matched_jobs)))
         grand_total = 0
         for op in operators:
-            op_jobs = [j for j in day_jobs if j["operator"] == op]
+            op_jobs = [j for j in matched_jobs if j["operator"] == op]
             pdf.set_font("Helvetica", "B", 13)
             pdf.cell(0, 9, f"Group: {op} CODE", ln=True)
             group_total = 0
@@ -507,7 +551,8 @@ def create_pdf_report(target_date_str):
                     for j in sel_jobs:
                         done_cnt = j["done"]
                         sub_total += done_cnt
-                        pdf.cell(0, 6, f"      Code {j['code']}  ---  {done_cnt} pcs (Done: {j['done']}, NoE: {j['noe']}, Serv: {j['serv']})", ln=True)
+                        d_str = f" [{j['work_date']}]" if is_monthly else ""
+                        pdf.cell(0, 6, f"      Code {j['code']}{d_str}  ---  {done_cnt} pcs (Done: {j['done']}, NoE: {j['noe']}, Serv: {j['serv']})", ln=True)
                     pdf.set_font("Helvetica", "B", 10)
                     pdf.cell(0, 6, f"    Sub-total: {sub_total} pcs", ln=True)
                     sp_total += sub_total
@@ -599,6 +644,7 @@ def midnight_report_scheduler():
                 for spid, sp_txt in sprinter_reps.items():
                     try: bot.send_message(spid, sp_txt)
                     except Exception: pass
+                save_backup_to_github()
         except Exception:
             pass
         time.sleep(20)
@@ -616,17 +662,18 @@ def start_cmd(message):
 
         if not ADMIN_ID or uid == ADMIN_ID:
             ADMIN_ID = uid
+            trigger_async_backup()
             bot.send_message(
                 uid,
-                "✅ <b>Rolexbot Master Admin Panel</b>\n\n"
+                "✅ <b>Rolexbot Master Admin Panel (Persistent Backup Active)</b>\n\n"
                 "📌 <b>গ্রুপ সেটআপ:</b>\n"
                 "• Seller: <code>/setseller</code> | GP: <code>/setgp</code> | Robi: <code>/setrobi</code> | BL: <code>/setbl</code>\n\n"
-                "💰 <b>গোপন পেমেন্ট কমান্ড (শুধু আপনার জন্য):</b>\n"
-                "• সেলার রেট: <code>/setrate GP 50</code> (ROBI / BL)\n"
-                "• স্প্রিন্টার রেট: <code>/setsprate GP 30</code>\n"
-                "• সেলার পেমেন্ট জমা: <code>/addpay নাম টাকা</code>\n"
-                "• স্প্রিন্টার পেমেন্ট: <code>/addsppay নাম টাকা</code>\n"
-                "• ক্লিপ সেট: <code>/clip</code> | অটো আপডেট: <code>/autoupdate</code>",
+                "📅 <b>যেকোনো দিন বা মাসের রিপোর্ট:</b>\n"
+                "• নির্দিষ্ট দিন: <code>/report 2026-11-25</code> বা <code>/pdf 2026-11-25</code>\n"
+                "• পুরো মাস: <code>/month 2026-11</code> বা <code>/monthpdf 2026-11</code>\n\n"
+                "💰 <b>গোপন পেমেন্ট কমান্ড:</b>\n"
+                "• রেট: <code>/setrate GP 50</code> | <code>/setsprate GP 30</code>\n"
+                "• জমা: <code>/addpay নাম টাকা</code> | <code>/addsppay নাম টাকা</code>",
                 reply_markup=get_admin_home_kb()
             )
         else:
@@ -634,7 +681,6 @@ def start_cmd(message):
             kb.add(KeyboardButton("📱 Share My Contact", request_contact=True))
             bot.send_message(uid, "👋 স্বাগতম! ভেরিফিকেশনের জন্য নিচের বাটনে চাপ দিয়ে আপনার নম্বর শেয়ার করুন:", reply_markup=kb)
 
-# টেলিগ্রাম থেকেই সরাসরি GitHub-এ কোড আপডেট করার কমান্ড (Zero Termux)
 @bot.message_handler(commands=['autoupdate'])
 def auto_github_update(message):
     if message.chat.type != 'private' or not is_admin(message.from_user.id):
@@ -657,6 +703,7 @@ def auto_github_update(message):
         return
 
     try:
+        save_backup_to_github()
         api_url = f"https://api.github.com/repos/{GH_REPO}/contents/bot.py"
         headers = {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github.v3+json"}
         r = requests.get(api_url, headers=headers, timeout=15)
@@ -668,13 +715,12 @@ def auto_github_update(message):
         }
         put_r = requests.put(api_url, json=payload, headers=headers, timeout=20)
         if put_r.status_code in [200, 201]:
-            bot.reply_to(message, "✅ <b>GitHub-এ নতুন কোড পুশ হয়েছে!</b> Render অটোমেটিক ২ মিনিটের মধ্যে আপডেট হয়ে যাবে।")
+            bot.reply_to(message, "✅ <b>ডাটা ব্যাকআপ নিয়ে GitHub-এ নতুন কোড পুশ হয়েছে!</b> Render ২ মিনিটের মধ্যে আপডেট হয়ে যাবে।")
         else:
             bot.reply_to(message, f"⚠️ GitHub Error: {put_r.text}")
     except Exception as e:
         bot.reply_to(message, f"⚠️ আপডেট ব্যর্থ: {e}")
 
-# অ্যাডমিন-অনলি গোপন পেমেন্ট কমান্ডসমূহ
 @bot.message_handler(commands=['setrate', 'setsprate', 'addpay', 'addsppay'])
 def admin_payment_commands(message):
     if message.chat.type != 'private' or not is_admin(message.from_user.id):
@@ -695,6 +741,7 @@ def admin_payment_commands(message):
             else:
                 sprinter_rates[op] = rate
                 bot.reply_to(message, f"✅ স্প্রিন্টার <b>{op}</b> রেট সেট হয়েছে: <b>{rate}</b> টাকা/পিস")
+            trigger_async_backup()
         except Exception:
             bot.reply_to(message, "⚠️ সঠিক সংখ্যা দিন!")
         return
@@ -709,25 +756,38 @@ def admin_payment_commands(message):
             entry = {"date": get_bd_now().strftime("%Y-%m-%d"), "amount": amt}
             if cmd == '/addpay':
                 seller_payments.setdefault(person_name, []).append(entry)
-                bot.reply_to(message, f"💰 সেলার <b>{person_name}</b>-এর <b>{amt:,.2f}</b> টাকা পেমেন্ট রেকর্ড করা হয়েছে (শুধু আপনার লেজারে)।")
+                bot.reply_to(message, f"💰 সেলার <b>{person_name}</b>-এর <b>{amt:,.2f}</b> টাকা পেমেন্ট রেকর্ড হয়েছে।")
             else:
                 sprinter_payments.setdefault(person_name, []).append(entry)
-                bot.reply_to(message, f"💰 স্প্রিন্টার <b>{person_name}</b>-কে <b>{amt:,.2f}</b> টাকা পেমেন্ট রেকর্ড করা হয়েছে।")
+                bot.reply_to(message, f"💰 স্প্রিন্টার <b>{person_name}</b>-কে <b>{amt:,.2f}</b> টাকা পেমেন্ট রেকর্ড হয়েছে।")
+            trigger_async_backup()
         except Exception:
             bot.reply_to(message, "⚠️ শেষে সঠিক টাকার পরিমাণ দিন!")
 
-@bot.message_handler(commands=['report', 'pdf'])
-def date_wise_report_cmd(message):
+@bot.message_handler(commands=['report', 'pdf', 'month', 'monthpdf'])
+def date_and_month_report_cmd(message):
     if message.chat.type != 'private' or not is_admin(message.from_user.id):
         return
     parts = message.text.strip().split()
-    target_date = parts[1] if len(parts) > 1 else (get_bd_now() - timedelta(days=1)).strftime("%Y-%m-%d")
-    if parts[0].lower() == '/pdf':
-        pdf_buf = create_pdf_report(target_date)
-        bot.send_document(message.chat.id, pdf_buf, visible_file_name=f"Sprinter_Report_{target_date}.pdf", caption=f"📄 <b>SPRINTER DAILY REPORT ({target_date})</b>")
+    cmd = parts[0].lower()
+    now = get_bd_now()
+
+    if cmd in ['/month', '/monthpdf']:
+        target_m = parts[1] if len(parts) > 1 else now.strftime("%Y-%m")
+        if cmd == '/monthpdf':
+            pdf_buf = create_pdf_report(target_m, is_monthly=True)
+            bot.send_document(message.chat.id, pdf_buf, visible_file_name=f"Monthly_Report_{target_m}.pdf", caption=f"📄 <b>SPRINTER MONTHLY REPORT ({target_m})</b>")
+        else:
+            admin_rep, _, _ = generate_structured_reports(target_m, is_monthly=True)
+            bot.send_message(message.chat.id, admin_rep)
     else:
-        admin_rep, _, _ = generate_structured_reports(target_date)
-        bot.send_message(message.chat.id, admin_rep)
+        target_date = parts[1] if len(parts) > 1 else (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        if cmd == '/pdf':
+            pdf_buf = create_pdf_report(target_date, is_monthly=False)
+            bot.send_document(message.chat.id, pdf_buf, visible_file_name=f"Sprinter_Report_{target_date}.pdf", caption=f"📄 <b>SPRINTER DAILY REPORT ({target_date})</b>")
+        else:
+            admin_rep, _, _ = generate_structured_reports(target_date, is_monthly=False)
+            bot.send_message(message.chat.id, admin_rep)
 
 @bot.message_handler(content_types=['contact'])
 def handle_contact_verification(message):
@@ -740,6 +800,7 @@ def handle_contact_verification(message):
     name = message.from_user.first_name
     username = f"@{message.from_user.username}" if message.from_user.username else "নেই"
     verified_users[uid] = {"name": name, "phone": phone, "username": username}
+    trigger_async_backup()
     bot.send_message(uid, "✅ আপনার নম্বর ভেরিফাই সম্পন্ন হয়েছে! অ্যাডমিনের অনুমতির জন্য অপেক্ষা করুন।", reply_markup=ReplyKeyboardRemove())
 
     if uid in pending_join:
@@ -792,6 +853,7 @@ def set_groups_cmd(message):
     elif cmd == '/setbl':
         BL_GROUP_ID = message.chat.id
         bot.reply_to(message, f"✅ <b>BL Group (019/014)</b> সেট হয়েছে! (ID: <code>{BL_GROUP_ID}</code>)")
+    trigger_async_backup()
 
 @bot.message_handler(commands=['clip'])
 def set_clip(message):
@@ -813,20 +875,31 @@ def set_clip(message):
     clip_data.update({"items": items, "idx": 0, "small_used": 0, "big_used": 0, "total_done": 0})
     bot.reply_to(message, f"📋 মোট <b>{len(items)}</b> টি সেট Clip-এ সেভ হয়েছে!")
 
-@bot.message_handler(func=lambda m: m.chat.type == 'private' and m.text in ["📊 Live Dashboard", "🕯️ Hourly Candle", "📑 Today Report", "⏮️ Yesterday Report", "📄 Work PDF", "💰 Payment Ledger", "🧾 Payment PDF", "🟢 Bot ON", "🔴 Bot OFF"])
+@bot.message_handler(func=lambda m: m.chat.type == 'private' and m.text in ["📊 Live Dashboard", "🕯️ Hourly Candle", "📑 Today Report", "⏮️ Yesterday Report", "📆 Monthly Report", "📄 Work PDF", "💰 Payment Ledger", "🧾 Payment PDF", "💾 Backup Now", "🟢 Bot ON", "🔴 Bot OFF"])
 def admin_home_buttons(message):
     global BOT_ACTIVE
     if not is_admin(message.from_user.id): return
     now = get_bd_now()
     today_str = now.strftime("%Y-%m-%d")
     yesterday_str = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    this_month_str = now.strftime("%Y-%m")
+    last_month_str = (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
 
     if message.text in ["📊 Live Dashboard", "📑 Today Report"]:
-        admin_rep, _, _ = generate_structured_reports(today_str)
+        admin_rep, _, _ = generate_structured_reports(today_str, is_monthly=False)
         bot.send_message(message.chat.id, admin_rep, reply_markup=get_admin_home_kb())
     elif message.text == "⏮️ Yesterday Report":
-        admin_rep, _, _ = generate_structured_reports(yesterday_str)
+        admin_rep, _, _ = generate_structured_reports(yesterday_str, is_monthly=False)
         bot.send_message(message.chat.id, admin_rep, reply_markup=get_admin_home_kb())
+    elif message.text == "📆 Monthly Report":
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            InlineKeyboardButton(f"📆 চলতি মাস ({this_month_str})", callback_data=f"getmrep_{this_month_str}"),
+            InlineKeyboardButton(f"⏮️ গত মাস ({last_month_str})", callback_data=f"getmrep_{last_month_str}"),
+            InlineKeyboardButton(f"📄 চলতি মাস PDF", callback_data=f"getmpdf_{this_month_str}"),
+            InlineKeyboardButton(f"📄 গত মাস PDF", callback_data=f"getmpdf_{last_month_str}")
+        )
+        bot.send_message(message.chat.id, "📆 <b>কোন মাসের রিপোর্ট বা PDF দেখতে চান?</b>", reply_markup=kb)
     elif message.text == "🕯️ Hourly Candle":
         img_buf, caption_txt = create_hourly_candle_chart()
         bot.send_photo(message.chat.id, img_buf, caption=caption_txt, reply_markup=get_admin_home_kb())
@@ -842,6 +915,9 @@ def admin_home_buttons(message):
     elif message.text == "🧾 Payment PDF":
         pay_buf = create_payment_pdf()
         bot.send_document(message.chat.id, pay_buf, visible_file_name=f"Private_Payment_Ledger_{today_str}.pdf", caption=f"🧾 <b>ADMIN PRIVATE PAYMENT LEDGER ({today_str})</b>", reply_markup=get_admin_home_kb())
+    elif message.text == "💾 Backup Now":
+        save_backup_to_github()
+        bot.send_message(message.chat.id, "💾 <b>সব ডাটা নিরাপদে GitHub-এ ব্যাকআপ সেভ হয়েছে!</b>", reply_markup=get_admin_home_kb())
     elif message.text == "🟢 Bot ON":
         BOT_ACTIVE = True
         bot.send_message(message.chat.id, "🟢 <b>বট চালু (ON) করা হয়েছে!</b>", reply_markup=get_admin_home_kb())
@@ -880,6 +956,7 @@ def create_and_dispatch_job(source_chat_id, sender_user, retail_code, password, 
     sent = bot.send_message(target_chat, format_post(jid), reply_markup=get_keyboard(jid))
     jobs[jid]["msg_id"] = sent.message_id
     msg_to_job[sent.message_id] = jid
+    trigger_async_backup()
 
     skb = InlineKeyboardMarkup()
     skb.add(InlineKeyboardButton("🟢 আমি এখন OTP দিতে প্রস্তুত (Ready)", callback_data=f"selready_{jid}"))
@@ -959,8 +1036,6 @@ def handle_all_messages(message):
         valid_bl = bool(bl_nums and bl_code)
 
         if not (valid_gp or valid_robi or valid_bl):
-            if message.chat.type == 'private':
-                bot.reply_to(message, "⚠️ মেসেজে সঠিক কোড, পাসওয়ার্ড ও নম্বর পাওয়া যায়নি!")
             return
 
         if ADMIN_ID and (message.forward_from or message.forward_sender_name):
@@ -989,6 +1064,7 @@ def handle_reaction(reaction):
                 jobs[jid]["receiver_clean"] = reaction.user.first_name
                 jobs[jid]["sprinter_id"] = reaction.user.id
             update_main_message(jid, chat_id, msg_id)
+            trigger_async_backup()
 
 @bot.callback_query_handler(func=lambda call: True)
 def handle_buttons(call):
@@ -999,10 +1075,21 @@ def handle_buttons(call):
 
     if action == "getpdf":
         target_d = parts[1]
-        pdf_buf = create_pdf_report(target_d)
+        pdf_buf = create_pdf_report(target_d, is_monthly=False)
         bot.send_document(call.message.chat.id, pdf_buf, visible_file_name=f"Sprinter_Report_{target_d}.pdf", caption=f"📄 <b>SPRINTER DAILY REPORT ({target_d})</b>")
-        bot.answer_callback_query(call.id)
-        return
+        bot.answer_callback_query(call.id); return
+
+    if action == "getmrep":
+        target_m = parts[1]
+        admin_rep, _, _ = generate_structured_reports(target_m, is_monthly=True)
+        bot.send_message(call.message.chat.id, admin_rep)
+        bot.answer_callback_query(call.id); return
+
+    if action == "getmpdf":
+        target_m = parts[1]
+        pdf_buf = create_pdf_report(target_m, is_monthly=True)
+        bot.send_document(call.message.chat.id, pdf_buf, visible_file_name=f"Monthly_Report_{target_m}.pdf", caption=f"📄 <b>SPRINTER MONTHLY REPORT ({target_m})</b>")
+        bot.answer_callback_query(call.id); return
 
     if action in ["app", "dec"]:
         chat_id, uid = int(parts[1]), int(parts[2])
@@ -1141,6 +1228,7 @@ def handle_buttons(call):
             j["receiver"] = sprinter_name
             j["receiver_clean"] = call.from_user.first_name
             j["sprinter_id"] = call.from_user.id
+            trigger_async_backup()
             if j["timer_sec"] > 0 and j["current_idx"] < len(j["numbers"]):
                 j["waiting"] = True
                 t = threading.Timer(j["timer_sec"], unlock_next_number, args=(jid, call.message.chat.id, call.message.message_id))
@@ -1182,6 +1270,7 @@ def handle_buttons(call):
     update_main_message(jid, call.message.chat.id, call.message.message_id)
 
 if __name__ == "__main__":
+    load_backup_from_github()
     threading.Thread(target=run_flask, daemon=True).start()
     threading.Thread(target=midnight_report_scheduler, daemon=True).start()
     while True:
@@ -1189,3 +1278,5 @@ if __name__ == "__main__":
             bot.infinity_polling(timeout=30, long_polling_timeout=25, allowed_updates=["message", "callback_query", "chat_join_request", "message_reaction"])
         except Exception:
             time.sleep(3)
+
+D

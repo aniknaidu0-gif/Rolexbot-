@@ -29,13 +29,13 @@ msg_to_job = {}
 hourly_logs = []
 verified_users = {}
 pending_join = {}
-user_roles = {}          # uid -> "seller" | "sprinter"
-anon_aliases = {}        # uid -> "Seller #S01" / "Sprinter #P01"
+user_roles = {}
+anon_aliases = {}
 seller_areas = ["Al arafa", "Bandorbon", "Tejgao", "Dhaka Main"]
-submit_sessions = {}     # uid -> dict
+submit_sessions = {}
 waiting_new_area = set()
-waiting_proof = {}       # uid -> jid
-waiting_otp_input = {}   # uid -> jid
+waiting_proof = {}
+waiting_otp_input = {}
 waiting_admin_bridge = {}
 clip_data = {"items": [], "idx": 0, "small_used": 0, "big_used": 0, "total_done": 0}
 custom_timer_wait = {}
@@ -124,7 +124,7 @@ def load_backup_from_github():
 
 @app.route('/')
 def home():
-    return "Rolexbot All-in-One Master System (Anonymous Privacy + Smart OTP Vanish) is Running!"
+    return "Rolexbot All-in-One Master System is Running!"
 
 def run_flask():
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
@@ -165,6 +165,8 @@ def get_sprinter_home_kb():
 
 # ==================== JOB CARD & BUTTONS ====================
 def get_keyboard(job_id):
+    j = jobs.get(job_id, {})
+    serial_btn_text = "🙈 Hide" if j.get("show_list", False) else "🔢 Serial"
     kb = InlineKeyboardMarkup(row_width=4)
     kb.add(
         InlineKeyboardButton("📁 Origin", callback_data=f"orig_{job_id}"),
@@ -176,7 +178,7 @@ def get_keyboard(job_id):
         InlineKeyboardButton("📝 Entry", callback_data=f"noe_{job_id}"),
         InlineKeyboardButton("🔴 Serve", callback_data=f"serv_{job_id}"),
         InlineKeyboardButton("🟢 Done", callback_data=f"done_{job_id}"),
-        InlineKeyboardButton("🔢 Serial", callback_data=f"shov_{job_id}")
+        InlineKeyboardButton(serial_btn_text, callback_data=f"shov_{job_id}")
     )
     kb.add(
         InlineKeyboardButton("👤 Owner", callback_data=f"owner_{job_id}"),
@@ -211,8 +213,6 @@ def format_post(job_id):
     op_badge = op_map.get(j["operator"], j["operator"])
     area_line = f"📍 Area: <b>{j['area']}</b>\n" if j.get("area") else ""
     otp_status_line = f"🔑 OTP: <b>{j['otp_note']}</b>\n" if j.get("otp_note") else ""
-
-    # নাম সম্পূর্ণ গোপন রাখা হয়েছে (শুধু অ্যানোনিমাস আইডি দেখানো হবে)
     receiver_anon = j.get("receiver_anon", "Waiting...")
 
     text = (
@@ -263,7 +263,7 @@ def track_temp_msg(jid, chat_id, msg_id):
     if jid in jobs:
         jobs[jid].setdefault("temp_otp_msgs", []).append((chat_id, msg_id))
 
-# ==================== SMART PARSER (ROBI NAME/ALPHANUMERIC PASS) ====================
+# ==================== SMART PARSER (ROBI 019 TOP CODE + UNLABELED NAME/PASS) ====================
 def normalize_bd_phone(raw_num):
     if len(raw_num) == 10 and raw_num.startswith("1"):
         return "0" + raw_num
@@ -277,13 +277,28 @@ def normalize_bd_phone(raw_num):
         return raw_num[4:]
     return None
 
-def extract_smart_password(text):
-    # Pass / Password / P + স্পেস বা স্পেস ছাড়া যেকোনো নাম, অক্ষর বা সংখ্যা (যেমন: Pass Atik123, PassShafiq, P A112233)
+def extract_smart_password(text, lines=None, code_line_idx=None):
+    # ১. আগে Pass / Password / Pin / P লেবেল থাকলে খুঁজবে
     m = re.search(r"(?:password|pass|pin|\bp)\s*[:=\-]?\s*([A-Za-z0-9_@#\.\-]{3,30})", text, re.IGNORECASE)
     if m:
         val = m.group(1).strip()
         if not normalize_bd_phone(val):
             return val
+
+    # ২. লেবেল না থাকলে Retail কোডের ঠিক নিচের লাইনগুলো চেক করবে (যেমন শুধু নাম বা নাম+সংখ্যা বা ১২৩৪)
+    if lines is not None and code_line_idx is not None:
+        for offset in range(1, 4):
+            if code_line_idx + offset < len(lines):
+                cand = lines[code_line_idx + offset].strip()
+                if not cand:
+                    continue
+                # ওই লাইনে যদি কোনো ফোন নম্বর না থাকে, তবে সেটিই পাসওয়ার্ড
+                nums_here = re.findall(r"\d+", cand)
+                if any(normalize_bd_phone(n) for n in nums_here):
+                    break
+                clean_cand = re.sub(r"^(?:pass|password|pin)\s*[:=\-]?\s*", "", cand, flags=re.IGNORECASE).strip()
+                if 2 <= len(clean_cand) <= 30:
+                    return clean_cand
     return None
 
 def parse_work_message(text):
@@ -292,23 +307,40 @@ def parse_work_message(text):
 
     gp_nums, robi_nums, bl_nums = [], [], []
     line_phones = []
-    for line in lines:
+    ordered_phones = []
+    for idx, line in enumerate(lines):
         nums_in_line = re.findall(r"\d+", line)
         phones_here = []
         for n in nums_in_line:
             p = normalize_bd_phone(n)
             if p:
                 phones_here.append((p, line.strip()))
+                ordered_phones.append((p, idx, line.strip()))
         line_phones.append(phones_here)
 
-    for phones_here in line_phones:
-        for p, _ in phones_here:
-            if p.startswith(("017", "013")):
-                gp_nums.append(p)
-            elif p.startswith(("018", "016")):
-                robi_nums.append(p)
-            elif p.startswith(("019", "014")):
-                bl_nums.append(p)
+    for p, _, _ in ordered_phones:
+        if p.startswith(("017", "013")):
+            gp_nums.append(p)
+        elif p.startswith(("018", "016")):
+            robi_nums.append(p)
+        elif p.startswith(("019", "014")):
+            bl_nums.append(p)
+
+    # বিশেষ রবি চেক: নিচে যদি ম্যাক্সিমাম 018/016 নাম্বার থাকে, আর উপরে OTP যাওয়ার জন্য ১টি 019/014 বা 018/016 থাকে
+    is_robi_dominant = len(robi_nums) >= 1 and len(robi_nums) >= len(bl_nums)
+    if is_robi_dominant and ordered_phones:
+        first_p, first_idx, first_raw = ordered_phones[0]
+        # উপরের প্রথম নাম্বারটি যদি 019/014 হয় এবং নিচে 018/016 থাকে, তবে ওই 019/014 BL গ্রুপে যাবে না—রবির Retail Code হবে!
+        if first_p.startswith(("019", "014")) and len(bl_nums) == 1:
+            bl_nums.remove(first_p)
+            robi_code = first_p
+            robi_pass = extract_smart_password(text, lines, first_idx)
+            if not robi_pass:
+                for tok in all_tokens:
+                    if len(tok) in [4, 6, 8] and not normalize_bd_phone(tok):
+                        robi_pass = tok
+                        break
+            return (None, None, gp_nums), (robi_code, robi_pass or "N/A", robi_nums), (None, None, [])
 
     smart_pass = extract_smart_password(text)
     gp_code, gp_pass = None, smart_pass
@@ -322,15 +354,8 @@ def parse_work_message(text):
             gp_pass = tok
 
     if robi_nums:
-        if not robi_pass:
-            for tok in all_tokens:
-                if len(tok) in [6, 8] and not normalize_bd_phone(tok):
-                    robi_pass = tok
-                    break
-        if not robi_pass:
-            robi_pass = "N/A"
-
         candidate_code = None
+        candidate_line_idx = 0
         for idx, phones_here in enumerate(line_phones):
             if len(phones_here) == 1:
                 p, raw_l = phones_here[0]
@@ -340,12 +365,27 @@ def parse_work_message(text):
                     next_empty = (idx == len(lines) - 1) or (lines[idx + 1].strip() == "")
                     if has_label or (prev_empty and next_empty):
                         candidate_code = p
+                        candidate_line_idx = idx
                         break
         if candidate_code and len(robi_nums) > 1:
             robi_code = candidate_code
             robi_nums.remove(candidate_code)
         else:
             robi_code = robi_nums[0]
+            for p, l_idx, _ in ordered_phones:
+                if p == robi_code:
+                    candidate_line_idx = l_idx
+                    break
+
+        if not robi_pass:
+            robi_pass = extract_smart_password(text, lines, candidate_line_idx)
+        if not robi_pass:
+            for tok in all_tokens:
+                if len(tok) in [4, 6, 8] and not normalize_bd_phone(tok):
+                    robi_pass = tok
+                    break
+        if not robi_pass:
+            robi_pass = "N/A"
 
     if bl_nums:
         six_digits = [tok for tok in all_tokens if len(tok) == 6]
@@ -395,7 +435,7 @@ def get_clip_keyboard():
     kb.add(InlineKeyboardButton("❌ Close", callback_data="clipclose_0"))
     return kb
 
-# ==================== REPORTS & LEDGER (ADMIN ONLY REAL NAMES, USERS ANONYMOUS) ====================
+# ==================== REPORTS & LEDGER ====================
 def generate_structured_reports(filter_prefix, is_monthly=False):
     matched_jobs = [j for j in jobs.values() if j["work_date"].startswith(filter_prefix)]
     title_header = "📊 <b>SPRINTER MONTHLY REPORT</b>" if is_monthly else "📊 <b>SPRINTER DAILY REPORT</b>"
@@ -695,7 +735,7 @@ def user_private_buttons(message):
             bot.send_message(uid, f"💳 <b>MY WALLET ({get_anon_name(uid, 'Seller')})</b>\n💵 সর্বমোট কাজের বিল: <b>{tot:,.2f}</b> টাকা")
     elif txt in ["💬 Chat Admin", "🆘 Support", "⚠️ My Problems"]:
         waiting_admin_bridge[uid] = True
-        bot.send_message(uid, "🔒 <b>সরাসরি Admin সাপোর্ট চালু হয়েছে!</b>\nআপনার মেসেজ বা সমস্যার কথা লিখুন—এটি শুধু Admin দেখতে পাবেন (আপনার নাম অন্য কারো কাছে প্রকাশ হবে না):")
+        bot.send_message(uid, "🔒 <b>সরাসরি Admin সাপোর্ট চালু হয়েছে!</b>\nআপনার মেসেজ বা সমস্যার কথা লিখুন—এটি শুধু Admin দেখতে পাবেন:")
     elif txt == "📋 Clipboard Tool":
         if not clip_data["items"]:
             bot.send_message(uid, "📋 ক্লিপবোর্ড বর্তমানে খালি।")
@@ -755,12 +795,11 @@ def set_groups_cmd(message):
     elif cmd == '/setrobi': ROBI_GROUP_ID = message.chat.id
     elif cmd == '/setbl': BL_GROUP_ID = message.chat.id
     try:
-        # গ্রুপ লক: অ্যাডমিন ব্যতীত কেউ যাতে সাধারণ মেসেজ দিতে না পারে
-        bot.set_chat_permissions(message.chat.id, ChatPermissions(can_send_messages=False))
+        bot.set_chat_permissions(message.chat.id, ChatPermissions(can_send_messages=True))
     except Exception:
         pass
     trigger_async_backup(force=True)
-    bot.reply_to(message, f"✅ গ্রুপ সেট ও চ্যাট লক সম্পন্ন হয়েছে! (ID: <code>{message.chat.id}</code>)")
+    bot.reply_to(message, f"✅ গ্রুপ সেট ও অ্যান্টি-চ্যাট ফিল্টার চালু হয়েছে! (ID: <code>{message.chat.id}</code>)")
 
 @bot.message_handler(commands=['clip'])
 def set_clip(message):
@@ -858,14 +897,13 @@ def create_and_dispatch_job(seller_uid, sender_real_name, retail_code, password,
     trigger_async_backup()
     return jid
 
-# ==================== MESSAGE ROUTER (STRICT ANTI-CHAT + OTP + WIZARD) ====================
+# ==================== MESSAGE ROUTER ====================
 @bot.message_handler(content_types=['text', 'photo', 'document', 'video', 'voice', 'sticker'])
 def handle_all_messages(message):
     global ADMIN_ID
     uid = message.from_user.id
     chat_id = message.chat.id
 
-    # ১. গ্রুপে অ্যাডমিন ছাড়া কেউ সাধারণ মেসেজ দিলে অটোমেটিক ডিলিট (শুধু ক্যামেরা প্রুফ অনুমোদিত)
     if message.chat.type in ['group', 'supergroup']:
         if uid in waiting_proof and message.content_type == 'photo':
             jid = waiting_proof.pop(uid)
@@ -893,9 +931,7 @@ def handle_all_messages(message):
             except Exception: pass
             return
 
-    # ২. প্রাইভেট ইনবক্স হ্যান্ডলার
     if message.chat.type == 'private':
-        # Admin Bridge (শুধু অ্যাডমিনের সাথে যোগাযোগ, কোনো নাম প্রকাশ ছাড়া)
         if uid in waiting_admin_bridge and message.text:
             waiting_admin_bridge.pop(uid)
             role_label = "Seller" if user_roles.get(uid) == "seller" else "Sprinter"
@@ -905,7 +941,6 @@ def handle_all_messages(message):
             bot.send_message(uid, "✅ আপনার মেসেজ গোপনীয়তার সাথে Admin-এর কাছে পাঠানো হয়েছে!")
             return
 
-        # নতুন এরিয়া যোগ করা
         if uid in waiting_new_area and message.text:
             waiting_new_area.remove(uid)
             new_a = message.text.strip()[:30]
@@ -922,7 +957,6 @@ def handle_all_messages(message):
             bot.send_message(uid, f"✅ নতুন এরিয়া <b>{new_a}</b> সেভ হয়েছে!\n\n⚙️ <b>ধাপ ২: অপারেটর নির্বাচন করুন:</b>", reply_markup=kb)
             return
 
-        # সেলার ৬-ডিজিটের OTP পাঠালে (যতগুলো কোডই চলুক, নির্ভুল Job ID অনুযায়ী যাবে)
         if uid in waiting_otp_input and message.text:
             otp_match = re.fullmatch(r"\d{6}", message.text.strip())
             if otp_match:
@@ -949,7 +983,6 @@ def handle_all_messages(message):
                     track_temp_msg(jid, uid, m_sel.message_id)
                 return
 
-        # সেলার Submit Work সেশনে কাজের মেসেজ পেস্ট করলে -> প্রিভিউ কার্ড দেখাবে
         if uid in submit_sessions and submit_sessions[uid].get("step") == "paste" and message.text:
             if not BOT_ACTIVE:
                 bot.send_message(uid, "🔴 বট বর্তমানে বন্ধ আছে।")
@@ -977,7 +1010,6 @@ def handle_all_messages(message):
             sess["parsed_list"] = parsed_list
             sess["step"] = "preview"
 
-            # ডুপ্লিকেট চেক
             dup_notes = []
             for p_op, p_code, _, _ in parsed_list:
                 old_j = [oid for oid, oj in jobs.items() if oj["code"] == p_code]
@@ -1008,7 +1040,6 @@ def handle_all_messages(message):
             bot.send_message(uid, "\n".join(preview_lines), reply_markup=kb)
             return
 
-        # সরাসরি মেসেজ দিলে (Admin অথবা সেশন ছাড়া সাধারণ সেলার)
         if message.text and (is_admin(uid) or chat_id == SELLER_GROUP_ID):
             if not BOT_ACTIVE: return
             (gp_code, gp_pass, gp_nums), (robi_code, robi_pass, robi_nums), (bl_code, bl_pass, bl_nums) = parse_work_message(message.text)
@@ -1033,7 +1064,7 @@ def admin_reply_bridge(message):
     except Exception as e:
         bot.reply_to(message, f"⚠️ পাঠানো যায়নি: {e}")
 
-# ==================== REACTION CLAIM (ANONYMOUS) ====================
+# ==================== REACTION CLAIM ====================
 @bot.message_reaction_handler()
 def handle_reaction(reaction):
     if not BOT_ACTIVE: return
@@ -1061,7 +1092,6 @@ def handle_buttons(call):
     action = parts[0]
     uid = call.from_user.id
 
-    # ১. রোল সেটআপ
     if action == "setrole":
         role, t_uid = parts[1], int(parts[2])
         user_roles[t_uid] = role
@@ -1074,7 +1104,6 @@ def handle_buttons(call):
             bot.send_message(t_uid, f"✅ আপনার অ্যাকাউন্ট <b>{get_anon_name(t_uid, 'Sprinter')}</b> হিসেবে সেট হয়েছে!", reply_markup=get_sprinter_home_kb())
         return
 
-    # ২. সেলার Submit Work উইজার্ড বাটনসমূহ
     if action == "swarea":
         val = "_".join(parts[1:])
         if val == "NEW":
@@ -1135,7 +1164,6 @@ def handle_buttons(call):
         bot.edit_message_text(f"✅ <b>কাজ সফলভাবে পাঠানো হয়েছে!</b>\n🆔 Job ID: <b>{', '.join(created_ids)}</b>\n🔒 আপনার পরিচয় সম্পূর্ণ গোপন রাখা হয়েছে।", call.message.chat.id, call.message.message_id)
         return
 
-    # ৩. রিপোর্ট ও PDF বাটন
     if action in ["getpdf", "getmrep", "getmpdf"]:
         target = parts[1]
         if action == "getpdf":
@@ -1147,7 +1175,6 @@ def handle_buttons(call):
             bot.send_document(call.message.chat.id, create_pdf_report(target, True), visible_file_name=f"Monthly_{target}.pdf")
         bot.answer_callback_query(call.id); return
 
-    # ৪. জয়েন রিকোয়েস্ট অ্যাপ্রুভাল
     if action in ["app", "dec"]:
         c_id, t_uid = int(parts[1]), int(parts[2])
         try:
@@ -1161,7 +1188,6 @@ def handle_buttons(call):
             bot.answer_callback_query(call.id, f"⚠️ {e}", show_alert=True)
         return
 
-    # ৫. ক্লিপবোর্ড বাটন
     if action in ["clipdone", "clipclose"]:
         if action == "clipclose":
             try: bot.delete_message(call.message.chat.id, call.message.message_id)
@@ -1175,7 +1201,7 @@ def handle_buttons(call):
         bot.edit_message_text(format_clip_card(), call.message.chat.id, call.message.message_id, reply_markup=get_clip_keyboard())
         bot.answer_callback_query(call.id, "✅ পরবর্তী ডাটা দেওয়া হলো!"); return
 
-    # ==================== ৬. স্মার্ট OTP ফ্লো ও অটো-ভ্যানিশ সিস্টেম ====================
+    # ==================== OTP FLOW ====================
     if action == "otp":
         jid = int(parts[1])
         if jid not in jobs: return
@@ -1274,7 +1300,6 @@ def handle_buttons(call):
 
     if action == "selnextcode":
         jid = int(parts[1])
-        # সেলারের অন্য কোনো পেন্ডিং OTP জব থাকলে সেটিতে সুইচ করবে
         other_jobs = [oid for oid, oj in jobs.items() if oj.get("seller_id") == uid and oid != jid and oj["current_idx"] < len(oj["numbers"])]
         if other_jobs:
             next_jid = other_jobs[0]
@@ -1297,7 +1322,6 @@ def handle_buttons(call):
         if res_type == "done":
             sp_anon = j.get("receiver_anon", "Sprinter")
             j["otp_note"] = f"OTP Done By: {sp_anon} ({get_bd_now().strftime('%I:%M %p')})"
-            # সব মাঝখানের OTP মেসেজ অটো ভ্যানিশ (ডিলিট) হয়ে যাবে
             cleanup_otp_temp_msgs(jid)
             update_main_message(jid, j["target_chat_id"], j["msg_id"])
             bot.send_message(j["seller_id"], f"✅ <b>OTP Done (#{jid} | Retail: <code>{j['code']}</code>)</b> — কাজ সফলভাবে রানিং হয়েছে!")
@@ -1320,12 +1344,12 @@ def handle_buttons(call):
             track_temp_msg(jid, j["seller_id"], m_sel.message_id)
             bot.answer_callback_query(call.id); return
 
-    # ==================== ৭. জব কার্ডের অন্যান্য বাটন ====================
+    # ==================== JOB CARD BUTTONS ====================
     jid = int(parts[1])
     if jid not in jobs: return
     j = jobs[jid]
 
-    if action not in ["chat", "dele", "owner", "dataset"] and not j.get("reacted", False):
+    if action not in ["chat", "dele", "owner", "dataset", "shov"] and not j.get("reacted", False):
         bot.answer_callback_query(call.id, "🔒 কাজ শুরু করতে আগে মেসেজে একটি রিঅ্যাক্ট দিন!", show_alert=True); return
 
     if action == "prob":
@@ -1405,7 +1429,7 @@ def handle_buttons(call):
             bot.answer_callback_query(call.id, "✅ সব নম্বর শেষ!", show_alert=True); return
     elif action == "shov":
         j["show_list"] = not j.get("show_list", False)
-        bot.answer_callback_query(call.id, "🔢 সিরিয়াল ভিউ পরিবর্তন হয়েছে।")
+        bot.answer_callback_query(call.id, "🙈 লিস্ট ভ্যানিশ করা হয়েছে!" if not j["show_list"] else "🔢 সব নম্বর দেখানো হচ্ছে!")
     elif action == "clip":
         if not clip_data["items"]:
             bot.answer_callback_query(call.id, "⚠️ Clip খালি!", show_alert=True); return
